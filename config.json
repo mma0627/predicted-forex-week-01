@@ -1,0 +1,26 @@
+{
+  "slug": "predicted-forex-week-01",
+  "asset_class": "fx",
+  "time_in_force": "gtc",
+  "symbols": [
+    "EUR-USD.MASSIVE_FX",
+    "GBP-USD.MASSIVE_FX",
+    "AUD-USD.MASSIVE_FX",
+    "USD-JPY.MASSIVE_FX"
+  ],
+  "per_symbol_frac": {
+    "EUR-USD.MASSIVE_FX": 0.1,
+    "GBP-USD.MASSIVE_FX": 0.08,
+    "AUD-USD.MASSIVE_FX": 0.06,
+    "USD-JPY.MASSIVE_FX": 0.08,
+    "default": 0.05
+  },
+  "total_frac": 0.3,
+  "ma": {
+    "fast": 12,
+    "slow": 48,
+    "threshold": 0.0005
+  },
+  "poll_sec": 300,
+  "max_changes_per_day": 4
+}

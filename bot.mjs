@@ -91,6 +91,27 @@ export function volScale(vol) {
   if (!(vol > 0)) return 0;
   return Math.max(0.5, Math.min(1.5, 0.0008 / vol));
 }
+// USD value of a position. qty is in base-currency units and px is
+// quote-per-base, so EUR-USD value is qty*px but USD-JPY (base USD,
+// quote JPY) value is just qty — multiplying by the JPY rate was the
+// bug that made held look ~162x too large. Prefer the API's own
+// market_value (already USD) when present.
+export function usdValue(pair, qty, px, marketValue) {
+  if (Number.isFinite(marketValue) && marketValue !== 0) return marketValue;
+  const [base, quote] = pair.split('.')[0].split('-');
+  if (quote === 'USD') return qty * px;
+  if (base === 'USD') return qty;
+  return qty * px;
+}
+// Sell quantity in base units for a USD delta. FX instruments here
+// trade in integer steps (qty_increment 1), so floor to whole units;
+// USD-base pairs convert 1:1, USD-quote pairs divide by price.
+export function sellQty(pair, deltaUsd, px, heldQty) {
+  const [base, quote] = pair.split('.')[0].split('-');
+  const units = quote === 'USD' ? Math.abs(deltaUsd) / px
+    : base === 'USD' ? Math.abs(deltaUsd) : Math.abs(deltaUsd) / px;
+  return Math.floor(Math.min(heldQty, units));
+}
 
 async function submit(state, fields) {
   state.seq += 1;
@@ -119,20 +140,21 @@ async function cycle(state) {
   if (flatten) note(`risk-off: day ${(dayMove * 100).toFixed(2)}%, from peak ${(peakMove * 100).toFixed(2)}%`);
 
   const held = new Map((book.items || []).map(p =>
-    [String(p.symbol), { qty: Number(p.qty || 0), qtyText: String(p.qty || '0') }]));
+    [String(p.symbol), { qty: Number(p.qty || 0), qtyText: String(p.qty || '0'),
+                         marketValue: Number(p.market_value) }]));
   const series = await hourlySeries(CFG.symbols);
   let gross = 0;
   for (const [pair, closes] of series) {
     const pos = held.get(pair);
-    if (pos) gross += Math.abs(pos.qty * closes[closes.length - 1]);
+    if (pos) gross += Math.abs(usdValue(pair, pos.qty, closes[closes.length - 1], pos.marketValue));
   }
 
   for (const pair of CFG.symbols) {
     const closes = series.get(pair);
     if (!closes) { note(pair, 'no hourly series'); continue; }
     const px = closes[closes.length - 1];
-    const pos = held.get(pair) || { qty: 0, qtyText: '0' };
-    const current = pos.qty * px;
+    const pos = held.get(pair) || { qty: 0, qtyText: '0', marketValue: NaN };
+    const current = usdValue(pair, pos.qty, px, pos.marketValue);
     const trend = slowTrend(closes);
     let desired = 0;
     if (!flatten && trend && trend.gap > 0.0005 && volGate(trend.vol) &&
@@ -162,8 +184,8 @@ async function cycle(state) {
         if (!entry) state.entryAt[pair] = px;
         state.tranches[pair] = { done: Math.min(2, tranche.done + 1), lastAt: Date.now() };
       } else {
-        const qty = desired === 0 ? pos.qtyText
-          : (Math.floor(Math.min(pos.qty, Math.abs(delta) / px) * 100) / 100).toFixed(2);
+        const qty = desired === 0 ? String(Math.floor(pos.qty))
+          : String(sellQty(pair, delta, px, pos.qty));
         if (!(Number(qty) > 0)) continue;
         await submit(state, { symbol: pair, side: 'sell', type: 'market', qty });
         if (desired === 0) { delete state.entryAt[pair]; delete state.tranches[pair]; }

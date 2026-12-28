@@ -1,9 +1,16 @@
-// Naiwa Forex — conservative spot-FX paper bot for the predicted.gg race.
-// Trend-following long/flat book over four USD pairs. No shorting, no leverage:
-// a pair is either held at its capped weight or not held at all.
-// Orders carry client_order_id "mf1.<commit8>.<n>"; the counter lives in the
-// state file so tags stay monotonic across restarts. The API key is read from
-// the CT_API_KEY environment variable only and is never written to disk here.
+// Naiwa Forex — slow macro trend with a volatility gate for the
+// predicted.gg FX race. Deliberately the slowest book of the five: it
+// reads hourly closes (seeded from Yahoo, a month of history), compares
+// the 24-hour mean with the 96-hour mean, and only holds a pair when
+// the slow trend is up AND realised hourly volatility sits in a calm
+// band — dead tape has no trend to harvest and storm tape whipsaws a
+// weekly race. Position size scales inversely with volatility inside
+// per-pair caps and a 30% total cap; entries split into two tranches
+// half a day apart. Long/flat only, no shorting, no leverage. UTC-day
+// kill switches: halve at -0.5%, flat at -0.8%, halt at -2% from peak;
+// per-pair -3% hard stop. Orders carry client_order_id
+// "mf1.<commit8>.<n>" from a persistent counter; the API key comes from
+// CT_API_KEY in the environment only.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,31 +23,24 @@ const HOST = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').repla
 const STATE_PATH = process.env.STATE_FILE || join(ROOT, '.state.json');
 const CADENCE_MS = Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || CFG.poll_sec || 300) * 1000;
 
-const stamp = () => new Date().toISOString();
-const note = (...parts) => console.log(`[${stamp()}]`, ...parts);
-const todayUtc = () => stamp().slice(0, 10);
+const note = (...parts) => console.log(`[${new Date().toISOString()}]`, ...parts);
+const todayUtc = () => new Date().toISOString().slice(0, 10);
 
 function freshState() {
-  return {
-    seq: 0, samples: {}, entryAt: {}, bannedDay: {}, editsToday: {},
-    dayKey: null, dayOpenEquity: null, peakEquity: null, halted: false,
-  };
+  return { seq: 0, entryAt: {}, bannedDay: {}, editsToday: {}, tranches: {},
+           dayKey: null, dayOpenEquity: null, peakEquity: null, halted: false };
 }
 function readState() {
   if (!existsSync(STATE_PATH)) return freshState();
   try { return { ...freshState(), ...JSON.parse(readFileSync(STATE_PATH, 'utf8')) }; }
   catch { return freshState(); }
 }
-function persist(state) {
-  writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
-}
+const persist = state => writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
 
 async function getJson(url, init = {}, budgetMs = 20000) {
-  const reply = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(budgetMs),
-    headers: { accept: 'application/json', 'content-type': 'application/json', ...(init.headers || {}) },
-  });
+  const reply = await fetch(url, { ...init, signal: AbortSignal.timeout(budgetMs),
+    headers: { accept: 'application/json', 'content-type': 'application/json',
+               'user-agent': 'Mozilla/5.0', ...(init.headers || {}) } });
   const body = await reply.text();
   if (!reply.ok) throw new Error(`HTTP ${reply.status} from ${new URL(url).host}: ${body.slice(0, 180)}`);
   return JSON.parse(body);
@@ -51,66 +51,65 @@ function authed(path, init = {}) {
   return getJson(HOST + path, { ...init, headers: { authorization: `Bearer ${key}` } }, 30000);
 }
 
-// Yahoo's public chart endpoint quotes each pair as e.g. EURUSD=X. It is only
-// the signal source; fills happen on predicted.gg at its own prices.
-async function quotePairs(pairs) {
-  const quotes = new Map();
+// Hourly closes for a month: the slow averages need days, not minutes.
+async function hourlySeries(pairs) {
+  const out = new Map();
   for (const pair of pairs) {
     const ticker = pair.split('.')[0].replace('-', '') + '=X';
     try {
       const doc = await getJson(
-        `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=5m&range=1d`,
-        { headers: { 'user-agent': 'Mozilla/5.0' } });
-      const px = Number(doc?.chart?.result?.[0]?.meta?.regularMarketPrice);
-      if (px > 0) quotes.set(pair, px);
-    } catch (err) {
-      note(pair, 'quote failed:', err.message);
-    }
+        `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}?interval=60m&range=1mo`);
+      const result = doc?.chart?.result?.[0];
+      const closes = (result?.indicators?.quote?.[0]?.close || []).filter(p => p > 0);
+      const last = Number(result?.meta?.regularMarketPrice);
+      if (last > 0) closes.push(last);
+      if (closes.length >= 96) out.set(pair, closes);
+    } catch (err) { note(pair, 'quote failed:', err.message); }
   }
-  return quotes;
+  return out;
 }
 
-// Fast/slow moving-average gap, expressed relative to the slow average.
-// Returns 1 (uptrend), -1 (downtrend), 0 (flat tape) or null while warming up.
-export function trendSignal(series, fast = CFG.ma.fast, slow = CFG.ma.slow, band = CFG.ma.threshold) {
-  if (series.length < slow) return null;
-  const avg = xs => xs.reduce((sum, x) => sum + x, 0) / xs.length;
-  const gap = (avg(series.slice(-fast)) - avg(series.slice(-slow))) / avg(series.slice(-slow));
-  if (gap > band) return 1;
-  if (gap < -band) return -1;
-  return 0;
+// Slow trend gap plus realised hourly volatility over the last day.
+export function slowTrend(closes) {
+  if (!closes || closes.length < 96) return null;
+  const avg = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
+  const fast = avg(closes.slice(-24)), slow = avg(closes.slice(-96));
+  const rets = [];
+  for (let i = closes.length - 24; i < closes.length; i++)
+    rets.push(Math.log(closes[i] / closes[i - 1]));
+  const mean = avg(rets);
+  const vol = Math.sqrt(rets.reduce((a, r) => a + (r - mean) ** 2, 0) / rets.length);
+  return { gap: (fast - slow) / slow, vol };
+}
+// Calm-band gate: too quiet means no trend, too wild means whipsaw.
+export function volGate(vol) {
+  return vol >= 0.0002 && vol <= 0.0025;
+}
+// Inverse-vol sizing multiplier, clamped so one quiet pair cannot
+// swallow the whole book.
+export function volScale(vol) {
+  if (!(vol > 0)) return 0;
+  return Math.max(0.5, Math.min(1.5, 0.0008 / vol));
 }
 
 async function submit(state, fields) {
   state.seq += 1;
   const tag = `mf1.${(process.env.RACE_COMMIT8 || 'dryrun00').toLowerCase()}.${state.seq}`;
   const payload = { client_order_id: tag, asset_class: 'fx', time_in_force: CFG.time_in_force, ...fields };
-  if (!LIVE) {
-    note('dry-run order', JSON.stringify(payload));
-    return { dry: true };
-  }
+  if (!LIVE) { note('dry-run order', JSON.stringify(payload)); return { dry: true }; }
   const ack = await authed('/v1/orders', { method: 'POST', body: JSON.stringify(payload) });
   note('order', payload.side, payload.symbol, payload.notional || payload.qty,
-    'tag=' + tag, 'status=' + (ack.order?.status || 'accepted'));
+       'tag=' + tag, 'status=' + (ack.order?.status || 'accepted'));
   return ack;
 }
-
-function weightFor(pair) {
-  const table = CFG.per_symbol_frac;
-  if (typeof table === 'number') return table;
-  return table[pair] ?? table.default ?? 0.05;
-}
+const weightFor = pair => CFG.per_symbol_frac[pair] ?? CFG.per_symbol_frac.default ?? 0.05;
 
 async function cycle(state) {
   const day = todayUtc();
   const [account, book] = await Promise.all([authed('/v1/account'), authed('/v1/positions')]);
   const equity = Number(account.equity ?? account.equity_usd ?? 0);
   if (!(equity > 0)) throw new Error('account equity missing');
-  if (state.dayKey !== day) {
-    state.dayKey = day;
-    state.dayOpenEquity = equity;
-    state.editsToday = {};
-  }
+  if (state.dayKey !== day) { state.dayKey = day; state.dayOpenEquity = equity; state.editsToday = {}; }
   state.peakEquity = Math.max(state.peakEquity || equity, equity);
   const dayMove = equity / state.dayOpenEquity - 1;
   const peakMove = equity / state.peakEquity - 1;
@@ -121,62 +120,57 @@ async function cycle(state) {
 
   const held = new Map((book.items || []).map(p =>
     [String(p.symbol), { qty: Number(p.qty || 0), qtyText: String(p.qty || '0') }]));
-  const quotes = await quotePairs(CFG.symbols);
-
+  const series = await hourlySeries(CFG.symbols);
   let gross = 0;
-  for (const [pair, pos] of held) {
-    const px = quotes.get(pair);
-    if (px) gross += Math.abs(pos.qty * px);
+  for (const [pair, closes] of series) {
+    const pos = held.get(pair);
+    if (pos) gross += Math.abs(pos.qty * closes[closes.length - 1]);
   }
 
   for (const pair of CFG.symbols) {
-    const px = quotes.get(pair);
-    if (!px) { note(pair, 'no quote this cycle'); continue; }
-    const series = state.samples[pair] || [];
-    series.push(px);
-    while (series.length > 96) series.shift();
-    state.samples[pair] = series;
-
+    const closes = series.get(pair);
+    if (!closes) { note(pair, 'no hourly series'); continue; }
+    const px = closes[closes.length - 1];
     const pos = held.get(pair) || { qty: 0, qtyText: '0' };
     const current = pos.qty * px;
-    const trend = trendSignal(series);
-
+    const trend = slowTrend(closes);
     let desired = 0;
-    if (!flatten && trend === 1 && state.bannedDay[pair] !== day) {
-      desired = equity * weightFor(pair) * (cautious ? 0.5 : 1);
+    if (!flatten && trend && trend.gap > 0.0005 && volGate(trend.vol) &&
+        state.bannedDay[pair] !== day) {
+      desired = equity * weightFor(pair) * volScale(trend.vol) * (cautious ? 0.5 : 1);
       const room = equity * CFG.total_frac - (gross - current);
       if (desired > room) desired = Math.max(current, room);
     }
     const entry = state.entryAt[pair];
     if (pos.qty > 0 && entry && px / entry - 1 <= -0.03) {
-      desired = 0;
-      state.bannedDay[pair] = day;
-      note(pair, 'hard stop at -3% from entry');
+      desired = 0; state.bannedDay[pair] = day; note(pair, 'hard stop at -3%');
     }
-    if (trend === null && !flatten) continue; // still collecting the slow window
-
+    // Two tranches half a day apart: slow book, slow entries.
+    const tranche = state.tranches[pair] || { done: 0, lastAt: 0 };
+    if (desired > current && tranche.done < 2) {
+      if (Date.now() - tranche.lastAt < 12 * 3600e3) desired = current;
+      else desired = Math.min(desired, current + equity * weightFor(pair) / 2);
+    }
+    note(pair, `px=${px} gap=${trend ? (trend.gap * 100).toFixed(3) + '%' : 'warmup'}`,
+         `vol=${trend ? (trend.vol * 100).toFixed(3) + '%' : '-'} desired=${desired.toFixed(0)} held=${current.toFixed(0)}`);
     const delta = desired - current;
-    // Skip dust-sized rebalances: FX spreads would eat any edge they carry.
     if (Math.abs(delta) < equity * 0.003) continue;
-    if (desired > 0 && (state.editsToday[pair] || 0) >= (CFG.max_changes_per_day || 4)) continue;
-
+    if (desired > 0 && (state.editsToday[pair] || 0) >= (CFG.max_changes_per_day || 2)) continue;
     try {
       if (delta > 0) {
         await submit(state, { symbol: pair, side: 'buy', type: 'market', notional: delta.toFixed(2) });
-        state.entryAt[pair] = px;
+        if (!entry) state.entryAt[pair] = px;
+        state.tranches[pair] = { done: Math.min(2, tranche.done + 1), lastAt: Date.now() };
       } else {
-        const qty = desired === 0
-          ? pos.qtyText
+        const qty = desired === 0 ? pos.qtyText
           : (Math.floor(Math.min(pos.qty, Math.abs(delta) / px) * 100) / 100).toFixed(2);
         if (!(Number(qty) > 0)) continue;
         await submit(state, { symbol: pair, side: 'sell', type: 'market', qty });
-        if (desired === 0) delete state.entryAt[pair];
+        if (desired === 0) { delete state.entryAt[pair]; delete state.tranches[pair]; }
       }
       state.editsToday[pair] = (state.editsToday[pair] || 0) + 1;
       gross += delta;
-    } catch (err) {
-      note(pair, 'order refused:', err.message);
-    }
+    } catch (err) { note(pair, 'order refused:', err.message); }
   }
   persist(state);
 }
@@ -184,7 +178,7 @@ async function cycle(state) {
 async function run() {
   if (LIVE && !/^[0-9a-f]{8}$/i.test(process.env.RACE_COMMIT8 || ''))
     throw new Error('live trading needs RACE_COMMIT8 set to the submitted commit prefix');
-  note(`Naiwa Forex starting, live=${LIVE}, cadence=${CADENCE_MS / 1000}s, pairs=${CFG.symbols.join(' ')}`);
+  note(`Naiwa Forex slow-trend vol-gated live=${LIVE} cadence=${CADENCE_MS / 1000}s pairs=${CFG.symbols.join(' ')}`);
   const state = readState();
   for (;;) {
     try { await cycle(state); } catch (err) { note('cycle error:', err.message); }
@@ -193,6 +187,5 @@ async function run() {
     await new Promise(done => setTimeout(done, CADENCE_MS));
   }
 }
-
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
   run().catch(err => { console.error(err.message); process.exit(1); });

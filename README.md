@@ -8,11 +8,10 @@ Conservative paper-trading bot for the make.fun / predicted.gg race `predicted-f
 scored by annualized MPPM(gamma=10). Long/flat only, no shorting, no leverage.
 
 ## Strategy
-- Slow moving-average trend filter on 5-minute samples; enter only on a clear
-  fast-over-slow gap, exit when the trend breaks.
-- Hard total-exposure cap and per-symbol caps in `config.json`, sized for
-  gamma=10 variance drag rather than raw return. Options premium at risk is
-  capped near 1% of equity in total.
+- Slow macro trend: hourly closes, 24h mean vs 96h mean, and only when
+  realised hourly volatility sits in a calm band (dead tape and storm
+  tape both gated out). Inverse-volatility sizing, two tranches 12h apart.
+- Hard 30% total-exposure cap and per-pair caps in `config.json`.
 - Kill switches anchored to UTC days: halve at -0.5% day PnL, flat at -0.8%,
   halt at -2% from peak; per-symbol -3% hard stop (options: -50% premium stop
   via the same exit path when the mark collapses).

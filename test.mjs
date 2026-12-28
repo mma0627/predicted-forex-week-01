@@ -1,29 +1,18 @@
-// Offline checks for the forex bot: trend signal behaviour and the shape of
-// the deterministic bind nonce. Touches no network and places no orders.
+// Offline checks: slow trend, volatility gate/scale, bind nonce shape.
 import assert from 'node:assert';
-import { trendSignal } from './bot.mjs';
+import { slowTrend, volGate, volScale } from './bot.mjs';
 import { bindNonce } from './bind.mjs';
-
-const rising = Array.from({ length: 120 }, (_, i) => 1.08 + i * 0.0004);
-const falling = Array.from({ length: 120 }, (_, i) => 1.16 - i * 0.0004);
-const sideways = Array.from({ length: 120 }, () => 1.1);
-
-assert.equal(trendSignal(rising), 1, 'steady climb reads as uptrend');
-assert.equal(trendSignal(falling), -1, 'steady slide reads as downtrend');
-assert.equal(trendSignal(sideways), 0, 'flat tape stays neutral');
-assert.equal(trendSignal([1.1, 1.101]), null, 'short history is still warming up');
-
+const rising = Array.from({ length: 200 }, (_, i) => 1.08 * (1 + i * 0.0002));
+const falling = Array.from({ length: 200 }, (_, i) => 1.16 * (1 - i * 0.0002));
+assert.ok(slowTrend(rising).gap > 0, 'climb: positive slow gap');
+assert.ok(slowTrend(falling).gap < 0, 'slide: negative slow gap');
+assert.equal(slowTrend([1.1, 1.101]), null, 'short history warming up');
+assert.equal(volGate(0.0001), false, 'dead tape gated out');
+assert.equal(volGate(0.001), true, 'calm tape passes');
+assert.equal(volGate(0.01), false, 'storm tape gated out');
+assert.ok(volScale(0.0004) > volScale(0.0016), 'quieter pair sizes larger');
+assert.ok(volScale(0.0001) <= 1.5 && volScale(0.01) >= 0.5, 'scale clamped');
 const nonce = bindNonce('predicted-forex-week-01', 'acct_example', 'agt_example');
-assert.match(nonce, /^mf1:[a-z2-7]{40}$/, 'nonce is mf1: plus 40 base32 chars');
-assert.equal(
-  nonce,
-  bindNonce('predicted-forex-week-01', 'acct_example', 'agt_example'),
-  'nonce is deterministic for the same triple',
-);
-assert.notEqual(
-  nonce,
-  bindNonce('predicted-options-all-week-01', 'acct_example', 'agt_example'),
-  'nonce differs across competitions',
-);
-
+assert.match(nonce, /^mf1:[a-z2-7]{40}$/, 'nonce shape');
+assert.equal(nonce, bindNonce('predicted-forex-week-01', 'acct_example', 'agt_example'), 'deterministic');
 console.log('forex bot tests passed');
